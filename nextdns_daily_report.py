@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""Daily NextDNS website report, emailed to you.
+"""Daily NextDNS browsing timeline, emailed to you.
 
-Pulls the last 24 hours of DNS logs from the NextDNS API, groups them by
-device, drops common background noise, and emails a plain-text summary.
-Standard library only, so nothing to install.
+Pulls the last 24 hours of DNS logs from the NextDNS API and turns them into a
+per-device timeline of site activity, e.g.
+    3:10 PM - 3:45 PM  youtube.com  (212 lookups)
+Note: DNS only shows domains, not exact pages or URLs.
 
 Required environment variables:
   NEXTDNS_API_KEY     your key from my.nextdns.io -> Account
-  NEXTDNS_PROFILE_ID  the 6-character configuration ID (shown on Setup tab)
+  NEXTDNS_PROFILE_ID  the 6-character configuration ID (Setup tab)
   SMTP_USER           the email address you send from (e.g. your Gmail)
   SMTP_PASS           an app password (NOT your normal password)
 Optional:
   MAIL_TO             where to send the report (default: SMTP_USER)
   SMTP_HOST           default smtp.gmail.com
-  TOP_N               sites to list per device (default 25)
+  REPORT_TZ           time zone for the report (default America/Denver)
+  SESSION_GAP_MIN     minutes of silence that end a "visit" (default 5)
+  MIN_QUERIES         hide visits with fewer lookups than this (default 2)
+  MAX_LINES           max timeline lines per device (default 150)
 """
 import json
 import os
@@ -21,8 +25,9 @@ import smtplib
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from email.message import EmailMessage
+from zoneinfo import ZoneInfo
 
 API_KEY = os.environ["NEXTDNS_API_KEY"]
 PROFILE = os.environ["NEXTDNS_PROFILE_ID"]
@@ -30,7 +35,10 @@ SMTP_USER = os.environ["SMTP_USER"]
 SMTP_PASS = os.environ["SMTP_PASS"]
 MAIL_TO = os.environ.get("MAIL_TO", SMTP_USER)
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-TOP_N = int(os.environ.get("TOP_N", "25"))
+TZ = ZoneInfo(os.environ.get("REPORT_TZ", "America/Denver"))
+GAP = timedelta(minutes=int(os.environ.get("SESSION_GAP_MIN", "5")))
+MIN_QUERIES = int(os.environ.get("MIN_QUERIES", "2"))
+MAX_LINES = int(os.environ.get("MAX_LINES", "150"))
 
 # Background / infrastructure domains that clutter the report.
 # Edit freely. Anything matched here is counted but not listed.
@@ -68,8 +76,36 @@ def is_noise(domain):
     return domain.endswith(NOISE_SUFFIXES)
 
 
+def parse_ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(TZ)
+
+
+def clock(dt):
+    return dt.strftime("%I:%M %p").lstrip("0")
+
+
+def make_visits(events):
+    """events: list of (datetime, site). Returns sorted (start, end, site, count)."""
+    by_site = defaultdict(list)
+    for dt, site in events:
+        by_site[site].append(dt)
+    visits = []
+    for site, times in by_site.items():
+        times.sort()
+        start = prev = times[0]
+        n = 1
+        for t in times[1:]:
+            if t - prev > GAP:
+                visits.append((start, prev, site, n))
+                start, n = t, 0
+            prev = t
+            n += 1
+        visits.append((start, prev, site, n))
+    return sorted(visits)
+
+
 def build_report(rows):
-    visited = defaultdict(Counter)   # device -> site -> count
+    events = defaultdict(list)       # device -> [(time, site)]
     blocked = defaultdict(Counter)   # device -> site -> count
     noise_count = Counter()          # device -> hidden background queries
 
@@ -81,31 +117,48 @@ def build_report(rows):
         elif is_noise(site):
             noise_count[device] += 1
         else:
-            visited[device][site] += 1
+            try:
+                events[device].append((parse_ts(r["timestamp"]), site))
+            except (KeyError, ValueError):
+                pass
 
-    lines = [f"DNS report, last 24 hours ({len(rows)} total queries)", ""]
-    devices = sorted(set(visited) | set(blocked) | set(noise_count))
+    lines = [f"Browsing timeline, last 24 hours ({len(rows)} total lookups)",
+             f"Times are {TZ.key}. Domains only: DNS can't show exact pages.", ""]
+    devices = sorted(set(events) | set(blocked) | set(noise_count))
     if not devices:
         lines.append("No activity found. If that seems wrong, check that logging is on in NextDNS.")
+
     for device in devices:
         lines.append(f"=== {device} ===")
-        top = visited[device].most_common(TOP_N)
-        if top:
-            lines.append("Sites visited:")
-            lines += [f"  {site}  ({n})" for site, n in top]
+        visits = make_visits(events[device])
+        shown = [v for v in visits if v[3] >= MIN_QUERIES]
+        hidden_short = len(visits) - len(shown)
+        if shown:
+            last_date = None
+            for i, (start, end, site, n) in enumerate(shown):
+                if i >= MAX_LINES:
+                    lines.append(f"  ...and {len(shown) - MAX_LINES} more visits")
+                    break
+                if start.date() != last_date:
+                    last_date = start.date()
+                    lines.append(f"-- {start:%a %b} {start.day} --")
+                span = clock(start) if start == end or clock(start) == clock(end) \
+                    else f"{clock(start)} - {clock(end)}"
+                lines.append(f"  {span}  {site}  ({n} lookups)")
         else:
-            lines.append("Sites visited: none beyond background traffic")
+            lines.append("No site visits beyond background traffic.")
         if blocked[device]:
             lines.append("Blocked attempts:")
             lines += [f"  {site}  ({n})" for site, n in blocked[device].most_common(15)]
-        lines.append(f"(Background queries hidden: {noise_count[device]})")
+        lines.append(f"(Hidden: {noise_count[device]} background lookups, "
+                     f"{hidden_short} very short visits)")
         lines.append("")
     return "\n".join(lines)
 
 
 def send_email(text):
     msg = EmailMessage()
-    msg["Subject"] = f"Daily DNS report {datetime.now(timezone.utc):%Y-%m-%d}"
+    msg["Subject"] = f"Daily browsing timeline {datetime.now(TZ):%Y-%m-%d}"
     msg["From"] = SMTP_USER
     msg["To"] = MAIL_TO
     msg.set_content(text)
